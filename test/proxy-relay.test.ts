@@ -64,6 +64,44 @@ test("logs a sanitized upstream CONNECT rejection status", async () => {
   }
 });
 
+test("direct relay CONNECT reaches the destination without an upstream proxy", async () => {
+  const destination = createServer((socket) => {
+    socket.once("data", () => socket.end("direct-ok"));
+  });
+  await new Promise<void>((resolve) => destination.listen(0, "127.0.0.1", resolve));
+  const destinationAddress = destination.address();
+  assert.ok(destinationAddress && typeof destinationAddress === "object");
+  const relay = new ProxyRelay(
+    { host: "127.0.0.1", port: 0 },
+    new JsonLogger({ directory: "", retentionFiles: 0, terminal: false })
+  );
+  await relay.start();
+  relay.setDirect();
+  try {
+    const relayUrl = new URL(relay.localProxyUrl);
+    const result = await new Promise<string>((resolve, reject) => {
+      const client = connect(Number(relayUrl.port), relayUrl.hostname);
+      let text = "";
+      let sent = false;
+      client.on("connect", () => client.write(`CONNECT 127.0.0.1:${destinationAddress.port} HTTP/1.1\r\n\r\n`));
+      client.on("data", (chunk) => {
+        text += chunk.toString("utf8");
+        if (!sent && text.includes("200 Connection Established")) {
+          sent = true;
+          client.write("ping");
+        }
+      });
+      client.on("end", () => resolve(text));
+      client.on("error", reject);
+    });
+    assert.match(result, /200 Connection Established/);
+    assert.match(result, /direct-ok/);
+  } finally {
+    await relay.stop();
+    await new Promise<void>((resolve, reject) => destination.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
 test("sends exact allocated credentials in upstream Basic authentication", async () => {
   const username = "user%2F name:/é";
   const password = "pass%40 word:/é";

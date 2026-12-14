@@ -11,6 +11,66 @@ const successfulBrowserEgress = async ({ countryCode }: { countryCode: string })
   observedIp: "203.0.113.200"
 });
 
+test("falls back to direct relay only after both egress checks match the target", async () => {
+  let direct = false;
+  const manager = new ProxyStateManager({
+    countries,
+    upstreamUrlTemplate: "http://user:secret@example.proxy:8080",
+    relay: {
+      localProxyUrl: "http://127.0.0.1:8788",
+      updateUpstream: async () => undefined,
+      setDirect: () => { direct = true; },
+      closeActiveTunnels: () => undefined
+    },
+    observeDirectEgress: async () => ({ ok: true, observedCountryCode: "US", observedIp: "203.0.113.50" }),
+    verifyEgress: async () => {
+      if (!direct) throw new AppError(502, "webshare_plan_unavailable", "Webshare unavailable");
+      return { ok: true, observedCountryCode: "US", observedIp: "203.0.113.50" };
+    },
+    verifyBrowserEgress: successfulBrowserEgress
+  });
+
+  const result = await manager.activateCountry("US");
+  assert.equal(result.connectionMode, "direct");
+  assert.equal(result.fallbackReason, "webshare_plan_unavailable");
+  assert.equal(result.upstream, undefined);
+  assert.equal(manager.isReady(), true);
+});
+
+test("rejects direct fallback when BrowserOS exits in another country", async () => {
+  const manager = new ProxyStateManager({
+    countries,
+    upstreamUrlTemplate: "http://user:secret@example.proxy:8080",
+    relay: {
+      localProxyUrl: "http://127.0.0.1:8788",
+      updateUpstream: async () => undefined,
+      setDirect: () => undefined,
+      closeActiveTunnels: () => undefined
+    },
+    observeDirectEgress: async () => ({ ok: true, observedCountryCode: "US", observedIp: "203.0.113.50" }),
+    verifyEgress: async ({ upstreamProxyUrl }) => {
+      if (upstreamProxyUrl) throw new AppError(502, "webshare_plan_unavailable", "Webshare unavailable");
+      return { ok: true, observedCountryCode: "US", observedIp: "203.0.113.50" };
+    },
+    verifyBrowserEgress: async () => ({ ok: true, observedCountryCode: "GB", observedIp: "203.0.113.51" })
+  });
+  await assert.rejects(() => manager.activateCountry("US"), /does not match target country/);
+  assert.equal(manager.isReady(), false);
+});
+
+test("advertises verified direct country when Webshare country loading fails", async () => {
+  const manager = new ProxyStateManager({
+    countries: [],
+    loadCountries: async () => { throw new AppError(502, "webshare_unavailable", "Webshare unavailable"); },
+    upstreamUrlTemplate: "http://user:secret@example.proxy:8080",
+    relay: { updateUpstream: async () => undefined, closeActiveTunnels: () => undefined },
+    observeDirectEgress: async () => ({ ok: true, observedCountryCode: "LK", observedIp: "203.0.113.52" }),
+    verifyEgress: async () => ({ ok: true, observedCountryCode: "LK", observedIp: "203.0.113.52" }),
+    verifyBrowserEgress: successfulBrowserEgress
+  });
+  assert.deepEqual((await manager.listCountries()).map((country) => country.countryCode), ["LK"]);
+});
+
 test("activates a country by expanding the upstream template, rotating a session, and verifying egress", async () => {
   const relayUpdates: string[] = [];
   const destroyed: string[] = [];
@@ -280,9 +340,9 @@ test("refreshes the provider and requires BrowserOS egress before marking ready"
   const result = await manager.activateCountry("US");
 
   assert.deepEqual(sequence, ["refresh", "close", "relay", "node", "browser"]);
-  assert.equal(result.upstream.mode, "direct");
-  assert.equal(result.upstream.host, "198.51.100.25");
-  assert.equal(result.upstream.port, 10001);
+  assert.equal(result.upstream?.mode, "direct");
+  assert.equal(result.upstream?.host, "198.51.100.25");
+  assert.equal(result.upstream?.port, 10001);
   assert.equal(result.nodeEgress.observedIp, "198.51.100.25");
   assert.equal(result.browserEgress.observedIp, "198.51.100.25");
   assert.doesNotMatch(JSON.stringify(result), /secret/);

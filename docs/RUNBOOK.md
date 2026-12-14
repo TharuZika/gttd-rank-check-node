@@ -114,7 +114,7 @@ The backend calls `/proxy?country=US` before using `/browser`, so active country
 
 ## Diagnostics
 
-For a browser-based check, open the gateway URL at `/diagnostics` (or `/`). Enter the configured node API token in the page without saving it, then use **Check BrowserOS MCP** for the MCP handshake or **Test proxy + egress** for the complete Webshare, Node, and BrowserOS verification. The page does not display or store Webshare credentials.
+For a browser-based check, open the gateway URL at `/diagnostics` (or `/`). Enter the configured node API token in the page without saving it, then use **Check BrowserOS MCP** for the MCP handshake or **Test proxy + egress** for Webshare or verified direct activation, Node egress, and BrowserOS egress. The page does not display or store Webshare credentials.
 
 Run:
 
@@ -133,10 +133,9 @@ Expected production checks:
 
 - `/health` returns `200`.
 - `/ready` returns `503` before a country is selected, then `200` after `/proxy?country=US`.
-- `/countries` includes the countries allocated to the configured plan (including `US` when it is allocated).
-- `/countries` contains every country currently allocated to the selected Webshare plan. The list is cached for five minutes; a stale valid cache is allowed only for `/countries` during temporary Webshare API failures.
-- `/proxy?country=US` forces a fresh Webshare list, selects a valid allocated US record, updates the local relay, and returns sanitized `upstream`, `nodeEgress`, and `browserEgress` data. A response from Webshare activity with `no_proxies_allocated` usually means a synthesized or obsolete username was used.
-- `/proxy?country=US` fails and leaves `/browser` blocked unless both Node and BrowserOS egress checks report the requested country and an observed IP. `/ready` is `200` only after that activation succeeds.
+- `/countries` includes the countries allocated to the configured plan and the verified direct egress country. The Webshare list is cached for five minutes; a stale valid cache is allowed during temporary Webshare API failures.
+- `/proxy?country=US` tries a fresh Webshare allocation first and returns sanitized `upstream`, `nodeEgress`, and `browserEgress` data. If Webshare is unavailable, the local relay switches to direct and the response reports `connectionMode: direct` and `fallbackReason`.
+- `/proxy?country=US` fails and leaves `/browser` blocked unless both Node and BrowserOS report a public IP in the requested country. Direct fallback is never accepted for a different Target country. `/ready` is `200` only after activation succeeds.
 - `/proxy?country=US` returns `rotationAttempts` and `ipChanged`. `ipChanged` is `null` for the first activation, `true` for a changed IP, and `false` when all three verified attempts returned the previous IP.
 - Logs under `C:\ProgramData\Findrhost\RankCheckNode\logs` do not contain API tokens, proxy passwords, or full credentialed proxy URLs.
 
@@ -150,7 +149,7 @@ When the Node service starts, the terminal prints readable logs for:
 
 During normal operation, each request prints `request_received` and `request_completed` events with the request ID, method, pathname, response status, and duration. Client errors and server errors are printed as warnings or errors. Proxy and BrowserOS MCP startup status checks are not repeated for every request.
 
-Country activation prints `proxy_country_activated`, `proxy_ip_changed`, or `proxy_ip_unchanged`. An unchanged IP is a warning but does not stop the bulk check after three successful country-verification attempts. A country mismatch, BrowserOS timeout/mismatch, or unavailable country list returns an error and prevents BrowserOS work from starting. BrowserOS runs under the restricted interactive account and uses only the local relay. If a registry diagnostic is needed, run `scripts\set-browseros-relay.ps1` as that user; it writes only the local relay to that user's `HKCU` and never writes Webshare credentials.
+Country activation prints `proxy_country_activated`, `proxy_ip_changed`, or `proxy_ip_unchanged`. An unchanged IP is a warning but does not stop the bulk check after three successful country-verification attempts. A country mismatch or BrowserOS timeout/mismatch prevents ranking work. BrowserOS uses only the local relay in both Webshare and direct modes. If a registry diagnostic is needed, run `scripts\set-browseros-relay.ps1` as that user; it writes only the local relay to that user's `HKCU` and never writes Webshare credentials.
 
 If an upstream CONNECT is rejected, `proxy_upstream_connect_rejected` includes only the HTTP status code (for example `407`). It does not include the proxy username, password, authorization header, or upstream response headers.
 

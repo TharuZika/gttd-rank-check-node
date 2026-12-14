@@ -47,6 +47,32 @@ export async function verifyEgressViaProxy(options: VerifyEgressViaProxyOptions)
   return parseEgressVerificationBody(body, options.expectedCountryCode, options.countryCodePath);
 }
 
+export async function observeDirectEgress(options: {
+  verificationUrl: string;
+  countryCodePath: string;
+  timeoutMs: number;
+}): Promise<EgressVerificationResult> {
+  const response = await fetch(options.verificationUrl, {
+    headers: { accept: "application/json", "user-agent": EGRESS_USER_AGENT },
+    signal: AbortSignal.timeout(options.timeoutMs)
+  });
+  if (!response.ok) {
+    throw new AppError(502, "direct_egress_http_error", "Direct egress verification failed", { statusCode: response.status });
+  }
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new AppError(502, "direct_egress_invalid_response", "Direct egress verification did not return JSON");
+  }
+  const observedCountryCode = String(readPath(payload, options.countryCodePath) ?? "").trim().toUpperCase();
+  const observedIp = String(readPath(payload, "ip") ?? readPath(payload, "query") ?? readPath(payload, "origin") ?? "").trim();
+  if (!/^[A-Z]{2}$/.test(observedCountryCode) || !observedIp) {
+    throw new AppError(502, "direct_egress_invalid_response", "Direct egress verification did not return country and IP");
+  }
+  return { ok: true, observedCountryCode, observedIp };
+}
+
 function createEgressHttpError(
   targetUrl: URL,
   statusCode: number | undefined,

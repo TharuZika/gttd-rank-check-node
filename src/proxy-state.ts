@@ -10,6 +10,7 @@ const MAX_ROTATION_ATTEMPTS = 3;
 export interface RelayController {
   readonly localProxyUrl?: string;
   updateUpstream(url: string): Promise<void>;
+  setDirect?(): void;
   closeActiveTunnels(): void;
 }
 
@@ -38,12 +39,15 @@ export interface ProxyStateManagerOptions {
   upstreamMode?: WebshareConfig["mode"];
   relay: RelayController;
   verifyEgress: (request: VerifyEgressRequest) => Promise<EgressVerificationResult>;
+  observeDirectEgress?: () => Promise<EgressVerificationResult>;
   createSessionId?: () => string;
   logger?: Pick<JsonLogger, "info" | "warn">;
   sleep?: (milliseconds: number) => Promise<void>;
 }
 
 export interface ProxyActivationResult {
+  connectionMode: "webshare" | "direct";
+  fallbackReason?: string;
   countryCode: string;
   countryName: string;
   sessionId: string;
@@ -52,7 +56,7 @@ export interface ProxyActivationResult {
   verifiedAt: string;
   rotationAttempts: number;
   ipChanged: boolean | null;
-  upstream: UpstreamEndpointMetadata;
+  upstream?: UpstreamEndpointMetadata;
   nodeEgress: EgressVerificationResult;
   browserEgress: EgressVerificationResult;
 }
@@ -60,6 +64,8 @@ export interface ProxyActivationResult {
 export interface ProxySnapshot {
   ready: boolean;
   switching: boolean;
+  connectionMode?: "webshare" | "direct";
+  fallbackReason?: string;
   activeCountryCode?: string;
   activeCountryName?: string;
   sessionId?: string;
@@ -82,6 +88,7 @@ export class ProxyStateManager {
   private readonly upstreamMode?: WebshareConfig["mode"];
   private readonly relay: RelayController;
   private readonly verifyEgress: (request: VerifyEgressRequest) => Promise<EgressVerificationResult>;
+  private readonly observeDirectEgress?: () => Promise<EgressVerificationResult>;
   private readonly createSessionId: () => string;
   private readonly logger?: Pick<JsonLogger, "info" | "warn">;
   private readonly sleep: (milliseconds: number) => Promise<void>;
@@ -101,20 +108,45 @@ export class ProxyStateManager {
     }
     this.relay = options.relay;
     this.verifyEgress = options.verifyEgress;
+    this.observeDirectEgress = options.observeDirectEgress;
     this.createSessionId = options.createSessionId ?? (() => randomInt(1, 2_147_483_647).toString());
     this.logger = options.logger;
     this.sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
   }
 
   async listCountries(): Promise<CountryConfig[]> {
-    const countries = this.loadCountries ? await this.loadCountries() : this.countries;
-    return countries.map((country) => ({ ...country }));
+    let countries: CountryConfig[] = [];
+    let providerError: unknown;
+    try {
+      countries = this.loadCountries ? await this.loadCountries() : this.countries;
+    } catch (error) {
+      providerError = error;
+    }
+    if (this.observeDirectEgress) {
+      try {
+        const direct = await this.observeDirectEgress();
+        if (direct.ok && /^[A-Z]{2}$/.test(direct.observedCountryCode) && direct.observedIp) {
+          countries = [...countries, {
+            countryCode: direct.observedCountryCode,
+            countryName: new Intl.DisplayNames(["en"], { type: "region" }).of(direct.observedCountryCode) || direct.observedCountryCode
+          }];
+        }
+      } catch (error) {
+        if (countries.length === 0) throw providerError ?? error;
+      }
+    } else if (providerError) {
+      throw providerError;
+    }
+    const unique = new Map(countries.map((country) => [country.countryCode, country]));
+    return [...unique.values()].sort((a, b) => a.countryName.localeCompare(b.countryName));
   }
 
   snapshot(): ProxySnapshot {
     return {
       ready: this.current?.ready ?? false,
       switching: this.switching,
+      connectionMode: this.current?.connectionMode,
+      fallbackReason: this.current?.fallbackReason,
       activeCountryCode: this.current?.activeCountryCode,
       activeCountryName: this.current?.activeCountryName,
       sessionId: this.current?.sessionId,
@@ -144,6 +176,7 @@ export class ProxyStateManager {
 
     try {
       const countryCode = normalizeCountryCode(rawCountryCode);
+      try {
       await this.refreshProxyList?.();
       const countries = await this.listCountries();
       const country = countries.find((entry) => entry.countryCode === countryCode);
@@ -249,6 +282,7 @@ export class ProxyStateManager {
       this.current = {
         ready: true,
         switching: false,
+        connectionMode: "webshare",
         activeCountryCode: country.countryCode,
         activeCountryName: country.countryName,
         sessionId,
@@ -278,6 +312,7 @@ export class ProxyStateManager {
       }
 
       return {
+        connectionMode: "webshare",
         countryCode: country.countryCode,
         countryName: country.countryName,
         sessionId,
@@ -290,9 +325,68 @@ export class ProxyStateManager {
         nodeEgress: verification,
         browserEgress: browserVerification
       };
+      } catch (error) {
+        if (!this.observeDirectEgress || !this.relay.setDirect) throw error;
+        const fallbackReason = error instanceof AppError ? error.code : "webshare_activation_failed";
+        this.logger?.warn("proxy_direct_fallback", { countryCode, fallbackReason });
+        return await this.activateDirectCountry(countryCode, fallbackReason);
+      }
     } finally {
       this.switching = false;
     }
+  }
+
+  private async activateDirectCountry(countryCode: string, fallbackReason: string): Promise<ProxyActivationResult> {
+    this.current = undefined;
+    this.relay.setDirect!();
+    const observed = await this.verifyEgress({
+      countryCode,
+      sessionId: "direct",
+      upstreamProxyUrl: "",
+      localProxyUrl: this.relay.localProxyUrl ?? ""
+    });
+    if (!observed.ok || observed.observedCountryCode !== countryCode || !observed.observedIp) {
+      throw new AppError(502, "direct_egress_country_mismatch", "Direct Node egress does not match target country");
+    }
+    const browser = await this.verifyBrowserEgress({
+      countryCode,
+      sessionId: "direct",
+      upstreamProxyUrl: "",
+      localProxyUrl: this.relay.localProxyUrl ?? ""
+    });
+    if (!browser.ok || browser.observedCountryCode !== countryCode || !browser.observedIp) {
+      throw new AppError(502, "direct_browser_country_mismatch", "Direct BrowserOS egress does not match target country");
+    }
+    const countryName = new Intl.DisplayNames(["en"], { type: "region" }).of(countryCode) || countryCode;
+    const verifiedAt = new Date().toISOString();
+    this.current = {
+      ready: true,
+      switching: false,
+      connectionMode: "direct",
+      fallbackReason,
+      activeCountryCode: countryCode,
+      activeCountryName: countryName,
+      sessionId: "direct",
+      observedCountryCode: browser.observedCountryCode,
+      observedIp: browser.observedIp,
+      verifiedAt,
+      nodeEgress: observed,
+      browserEgress: browser
+    };
+    return {
+      connectionMode: "direct",
+      fallbackReason,
+      countryCode,
+      countryName,
+      sessionId: "direct",
+      observedCountryCode: browser.observedCountryCode,
+      observedIp: browser.observedIp,
+      verifiedAt,
+      rotationAttempts: 0,
+      ipChanged: null,
+      nodeEgress: observed,
+      browserEgress: browser
+    };
   }
 }
 

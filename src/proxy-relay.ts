@@ -23,6 +23,7 @@ export class ProxyRelay {
   private readonly server: Server;
   private readonly activeSockets = new Set<Duplex>();
   private upstream?: URL;
+  private direct = false;
   private boundPort?: number;
 
   constructor(endpoint: LocalEndpoint, logger: JsonLogger) {
@@ -69,6 +70,13 @@ export class ProxyRelay {
       throw new AppError(400, "unsupported_proxy_protocol", "Only HTTP upstream proxy URLs are supported");
     }
     this.upstream = parsed;
+    this.direct = false;
+  }
+
+  setDirect(): void {
+    this.closeActiveTunnels();
+    this.upstream = undefined;
+    this.direct = true;
   }
 
   closeActiveTunnels(): void {
@@ -79,6 +87,36 @@ export class ProxyRelay {
   }
 
   private handleHttpRequest(clientReq: IncomingMessage, clientRes: ServerResponse): void {
+    if (this.direct) {
+      let target: URL;
+      try {
+        target = new URL(clientReq.url || "");
+        if (target.protocol !== "http:") throw new Error("unsupported protocol");
+      } catch {
+        clientRes.writeHead(400).end();
+        return;
+      }
+      const headers = copyForwardHeaders(clientReq.headers);
+      delete headers["proxy-authorization"];
+      const request = httpRequest({
+        hostname: target.hostname,
+        port: Number(target.port || 80),
+        method: clientReq.method,
+        path: `${target.pathname}${target.search}`,
+        headers
+      }, (response) => {
+        clientRes.writeHead(response.statusCode ?? 502, copyForwardHeaders(response.headers));
+        response.pipe(clientRes);
+      });
+      request.on("socket", (socket) => this.trackSocket(socket));
+      request.setTimeout(UPSTREAM_TIMEOUT_MS, () => request.destroy());
+      request.on("error", () => {
+        if (!clientRes.headersSent) clientRes.writeHead(502);
+        clientRes.end();
+      });
+      clientReq.pipe(request);
+      return;
+    }
     if (!this.upstream) {
       clientRes.writeHead(503, { "content-type": "application/json" });
       clientRes.end(JSON.stringify({ error: "proxy_not_ready" }));
@@ -114,6 +152,30 @@ export class ProxyRelay {
   }
 
   private handleConnect(clientReq: IncomingMessage, clientSocket: Duplex, head: Buffer): void {
+    if (this.direct) {
+      let destination: URL;
+      try {
+        destination = new URL(`http://${clientReq.url || ""}`);
+        if (!destination.hostname || !destination.port) throw new Error("invalid destination");
+      } catch {
+        clientSocket.end("HTTP/1.1 400 Invalid CONNECT Target\r\n\r\n");
+        return;
+      }
+      const socket = netConnect(Number(destination.port), destination.hostname);
+      this.trackSocket(clientSocket);
+      this.trackSocket(socket);
+      socket.setTimeout(UPSTREAM_TIMEOUT_MS, () => socket.destroy());
+      socket.once("connect", () => {
+        socket.setTimeout(0);
+        clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head.length) socket.write(head);
+        clientSocket.pipe(socket);
+        socket.pipe(clientSocket);
+      });
+      socket.on("error", () => clientSocket.end("HTTP/1.1 502 Direct Connection Failed\r\n\r\n"));
+      clientSocket.on("error", () => socket.destroy());
+      return;
+    }
     if (!this.upstream) {
       clientSocket.end("HTTP/1.1 503 Proxy Not Ready\r\n\r\n");
       return;

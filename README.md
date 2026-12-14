@@ -1,6 +1,6 @@
 # GTTD Rank Check Node
 
-Windows VPS service for POI rank checks through BrowserOS and a country-selectable proxy relay.
+Service for POI rank checks through BrowserOS and a country-selectable local relay. It runs on a Windows desktop or VPS.
 
 ## Local / Direct Clone
 
@@ -47,4 +47,6 @@ See [docs/RUNBOOK.md](docs/RUNBOOK.md) for the Windows VPS setup, BrowserOS acco
 
 All endpoints except `/health` require `Authorization: Bearer <apiToken>`.
 
-`/countries` reads valid allocated proxy records from the configured Webshare plan. Calling `/proxy?country=XX` selects an exact allocated record for that country, connects through the configured Backbone endpoint (normally `p.webshare.io:80`), and verifies the country and egress IP. Rotation moves between allocated records for up to three verification attempts. The numeric `sessionId` returned by the API is a local activation identifier; it is not appended to the Webshare username.
+`/countries` includes valid allocated Webshare countries and the verified direct egress country. Calling `/proxy?country=XX` first tries an exact Webshare allocation and verifies both Node and BrowserOS egress. If Webshare activation is unavailable, the relay switches to a direct connection and verifies the public IP and country independently through Node and BrowserOS. A direct result is accepted only when both observed countries match `XX`; otherwise the check fails before browser ranking work starts. BrowserOS still connects through the localhost relay. The response reports `connectionMode` and, for direct fallback, `fallbackReason`. Webshare rotation tries up to three verified records. The numeric `sessionId` is a local activation identifier; it is not appended to the Webshare username.
+
+For a local desktop check, start BrowserOS MCP and the rank node, then configure the local backend with the node's `http://127.0.0.1:8787` gateway and API token. Choose a Based country for the POI rows and a Target country shown by `/countries`. A direct fallback can only run for the desktop's verified public country. If `ipapi.co` rate limits or challenges the egress query, the node uses `ipinfo.io` as a secondary country/IP source. Keep local tokens and Webshare credentials outside Git.

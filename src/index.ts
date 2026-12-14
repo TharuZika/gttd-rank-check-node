@@ -4,13 +4,29 @@ import { join } from "node:path";
 import { BrowserMcpProxy } from "./browser-proxy.js";
 import { createGatewayServer } from "./gateway.js";
 import { loadConfig } from "./config.js";
-import { verifyEgressViaProxy } from "./egress.js";
+import { observeDirectEgress, verifyEgressViaProxy } from "./egress.js";
 import { AppError } from "./errors.js";
 import { JsonLogger, sanitizeLogText } from "./logger.js";
 import { ProxyRelay } from "./proxy-relay.js";
 import { ProxyStateManager } from "./proxy-state.js";
 import { WebshareCountryProvider } from "./webshare.js";
 import type { AppConfig } from "./types.js";
+
+const SECONDARY_EGRESS_URL = "https://ipinfo.io/json";
+const SECONDARY_COUNTRY_PATH = "country";
+
+async function withSecondaryEgress<T>(primary: () => Promise<T>, secondary: () => Promise<T>, logger: JsonLogger): Promise<T> {
+  try {
+    return await primary();
+  } catch (error) {
+    const code = error instanceof AppError ? error.code : "unknown";
+    if (!/invalid_response|malformed_response|rate_limited|probe_timeout|egress_timeout|direct_egress_http_error/.test(code)) {
+      throw error;
+    }
+    logger.warn("egress_verification_source_fallback", { reason: code });
+    return secondary();
+  }
+}
 
 export interface StartedService {
   gateway: Server;
@@ -65,19 +81,51 @@ export async function startService(config: AppConfig, logger = new JsonLogger(co
         : undefined,
       relay,
       logger,
-      verifyEgress: ({ countryCode, localProxyUrl }) => verifyEgressViaProxy({
-        localProxyUrl,
-        verificationUrl: config.egressVerification.url.href,
-        expectedCountryCode: countryCode,
-        timeoutMs: config.egressVerification.timeoutMs,
-        countryCodePath: config.egressVerification.countryCodePath
-      }),
-      verifyBrowserEgress: ({ countryCode }) => browserProxy.verifyEgress({
-        verificationUrl: config.egressVerification.url.href,
-        expectedCountryCode: countryCode,
-        countryCodePath: config.egressVerification.countryCodePath,
-        timeoutMs: config.browserOs.requestTimeoutMs
-      })
+      observeDirectEgress: () => withSecondaryEgress(
+        () => observeDirectEgress({
+          verificationUrl: config.egressVerification.url.href,
+          countryCodePath: config.egressVerification.countryCodePath,
+          timeoutMs: config.egressVerification.timeoutMs
+        }),
+        () => observeDirectEgress({
+          verificationUrl: SECONDARY_EGRESS_URL,
+          countryCodePath: SECONDARY_COUNTRY_PATH,
+          timeoutMs: config.egressVerification.timeoutMs
+        }),
+        logger
+      ),
+      verifyEgress: ({ countryCode, localProxyUrl }) => withSecondaryEgress(
+        () => verifyEgressViaProxy({
+          localProxyUrl,
+          verificationUrl: config.egressVerification.url.href,
+          expectedCountryCode: countryCode,
+          timeoutMs: config.egressVerification.timeoutMs,
+          countryCodePath: config.egressVerification.countryCodePath
+        }),
+        () => verifyEgressViaProxy({
+          localProxyUrl,
+          verificationUrl: SECONDARY_EGRESS_URL,
+          expectedCountryCode: countryCode,
+          timeoutMs: config.egressVerification.timeoutMs,
+          countryCodePath: SECONDARY_COUNTRY_PATH
+        }),
+        logger
+      ),
+      verifyBrowserEgress: ({ countryCode }) => withSecondaryEgress(
+        () => browserProxy.verifyEgress({
+          verificationUrl: config.egressVerification.url.href,
+          expectedCountryCode: countryCode,
+          countryCodePath: config.egressVerification.countryCodePath,
+          timeoutMs: config.browserOs.requestTimeoutMs
+        }),
+        () => browserProxy.verifyEgress({
+          verificationUrl: SECONDARY_EGRESS_URL,
+          expectedCountryCode: countryCode,
+          countryCodePath: SECONDARY_COUNTRY_PATH,
+          timeoutMs: config.browserOs.requestTimeoutMs
+        }),
+        logger
+      )
     });
 
     gateway = createGatewayServer({ config, proxyState, logger, browserProxy });
